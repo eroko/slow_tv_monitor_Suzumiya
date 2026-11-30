@@ -1,0 +1,24 @@
+# 运行时产物
+__pycache__/
+*.py[cod]
+*.log
+monitor.log
+
+# 本地配置与数据（含 webhook 密钥，绝不提交）
+config.json
+events.jsonl
+events.jsonl.tmp
+snapshots/
+
+# 临时测试脚本与截图
+_testdata/
+
+# 前端依赖（web/dist 是构建产物，为了让 clone 下来就能跑，选择提交）
+frontend/node_modules/
+frontend/.vite/
+frontend/dist/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini

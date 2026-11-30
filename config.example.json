@@ -1,0 +1,51 @@
+{
+  "webhook": "",
+  "log_file": "events.jsonl",
+  "snapshot_dir": "snapshots",
+  "defaults": {
+    "black_min_duration": 15,
+    "black_pixel_threshold": 0.1,
+    "stall_timeout": 30,
+    "down_confirm": 20,
+    "down_recover_confirm": 20,
+    "black_recover_confirm": 8,
+    "hls_probe": true,
+    "hls_stall_timeout": 45,
+    "pdt_max_lag": 900,
+    "net_probe": true,
+    "net_probe_bytes": 2048,
+    "probe_interval": 5,
+    "restart_backoff": 8,
+    "sample_fps": 1,
+    "status_interval": 300,
+    "alert_min_duration": 0,
+    "alert_merge_window": 600,
+    "watchdog_timeout": 300,
+    "restart_backoff_max": 120
+  },
+  "streams": [
+    {
+      "name": "主路",
+      "url": "https://example.com/live/main.m3u8"
+    },
+    {
+      "name": "备路",
+      "url": "rtmp://example.com/live/backup",
+      "hls_probe": false
+    }
+  ],
+  "web_port": 8080,
+  "page_probe": true,
+  "pages": [
+    {
+      "name": "直播页面",
+      "url": "https://example.com/share/xxxx.shtml?id=1&key=5",
+      "check_interval": 5,
+      "stall_confirm": 30,
+      "black_confirm": 20,
+      "load_confirm": 40,
+      "enabled": true,
+      "device": "mobile"
+    }
+  ]
+}

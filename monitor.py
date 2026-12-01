@@ -60,6 +60,9 @@ SESSION_START = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 # 告警闸门，main() 里按配置初始化；None 表示不过滤
 ALERT_GATE: "AlertGate | None" = None
 
+# 事件日志滚动阈值，main() 里按配置覆盖；0 表示不滚动
+LOG_MAX_BYTES = 20 * 1024 * 1024
+
 DEFAULTS = {
     # 黑屏：连续黑场达到该秒数才告警
     "black_min_duration": 15.0,
@@ -97,6 +100,10 @@ DEFAULTS = {
     "watchdog_timeout": 300.0,
     # 断流重连的退避上限（指数增长：8 → 16 → 32 … 封顶）
     "restart_backoff_max": 120.0,
+    # 事件日志超过该字节数就滚动成 .1（0 = 不滚动）
+    "log_max_bytes": 20 * 1024 * 1024,
+    # 快照保留天数，超期在启动时清理（0 = 不清理）
+    "snapshot_keep_days": 30,
     # 每秒抽几帧做检测
     "sample_fps": 1,
     # 本地文件测试时按实时速度播放
@@ -274,31 +281,115 @@ class Watchdog(threading.Thread):
 class Notifier:
     """企业微信 / 钉钉 / 飞书 / 通用 webhook"""
 
-    def __init__(self, webhook: str = "", enabled: bool = True):
+    # 重试 2 次（共 3 次尝试）：企业微信偶发 502、DNS 抖动时，告警不能就这么丢了
+    RETRIES = 2
+    TIMEOUT = 5
+
+    def __init__(self, webhook: str = "", enabled: bool = True,
+                 retries: int = RETRIES, timeout: float = TIMEOUT):
         self.webhook = webhook.strip()
         self.enabled = enabled and bool(self.webhook)
+        self.retries = max(0, int(retries))
+        self.timeout = max(1.0, float(timeout))
+        self.last_error = ""
+
+    def _build_payload(self, text: str) -> dict:
+        url = self.webhook
+        if "qyapi.weixin.qq.com" in url:
+            return {"msgtype": "text", "text": {"content": text}}
+        if "oapi.dingtalk.com" in url:
+            return {"msgtype": "text", "text": {"content": text}}
+        if "feishu" in url or "larksuite" in url:
+            return {"msg_type": "text", "content": {"text": text}}
+        return {"text": text}
+
+    @staticmethod
+    def _check_body(raw: bytes) -> tuple[bool, str]:
+        """机器人哪怕 HTTP 200，也可能返回 errcode != 0（关键词、白名单不匹配）"""
+        try:
+            data = json.loads((raw or b"").decode("utf-8", "replace") or "{}")
+        except ValueError:
+            return True, ""
+        if not isinstance(data, dict):
+            return True, ""
+        for key in ("errcode", "code"):
+            if key in data:
+                code = str(data.get(key))
+                if code in ("0", "200"):
+                    return True, ""
+                msg = data.get("errmsg") or data.get("msg") or data.get("message") or ""
+                return False, f"{key}={code} {msg}".strip()
+        return True, ""
 
     def send(self, text: str) -> None:
         if not self.enabled:
             return
-        url = self.webhook
-        if "qyapi.weixin.qq.com" in url:
-            payload = {"msgtype": "text", "text": {"content": text}}
-        elif "oapi.dingtalk.com" in url:
-            payload = {"msgtype": "text", "text": {"content": text}}
-        elif "feishu" in url or "larksuite" in url:
-            payload = {"msg_type": "text", "content": {"text": text}}
-        else:
-            payload = {"text": text}
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            url, data=body, headers={"Content-Type": "application/json; charset=utf-8"}
-        )
+        body = json.dumps(self._build_payload(text), ensure_ascii=False).encode("utf-8")
+        error = ""
+        for attempt in range(self.retries + 1):
+            req = urllib.request.Request(
+                self.webhook, data=body,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read()
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+            else:
+                ok, why = self._check_body(raw)
+                if ok:
+                    self.last_error = ""
+                    return
+                # 业务侧拒收（关键词/白名单/机器人被移除），重试没有意义
+                self.last_error = why
+                log(f"webhook 被拒收: {why}", "WARN")
+                return
+            if attempt < self.retries:
+                time.sleep(1.0 * (attempt + 1))
+        self.last_error = error
+        log(f"webhook 推送失败（已尝试 {self.retries + 1} 次）: {error}", "WARN")
+
+
+def rotate_log(path: str, max_bytes: int | None = None) -> bool:
+    """事件日志超过阈值就滚动成 .1（只保留上一份，够排障用）"""
+    limit = LOG_MAX_BYTES if max_bytes is None else max_bytes
+    if not path or limit <= 0:
+        return False
+    try:
+        size = os.path.getsize(path)
+    except FileNotFoundError:
+        return False        # 还没写过任何事件，无需滚动
+    except OSError:
+        return False
+    if size <= limit:
+        return False
+    try:
+        os.replace(path, path + ".1")
+        human = f"{limit / 1024 / 1024:.0f}MB" if limit >= 1024 * 1024 else f"{limit / 1024:.0f}KB"
+        log(f"事件日志超过 {human}，已滚动为 {path}.1", "INFO")
+        return True
+    except OSError as exc:
+        log(f"事件日志滚动失败: {exc}", "WARN")
+        return False
+
+
+def cleanup_snapshots(folder: str, keep_days: int) -> int:
+    """删除超过保留期的截图，避免 snapshots/ 无限增长"""
+    if not folder or keep_days <= 0 or not os.path.isdir(folder):
+        return 0
+    cutoff = time.time() - keep_days * 86400
+    removed = 0
+    for entry in os.scandir(folder):
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                resp.read()
-        except Exception as exc:  # 网络问题不能影响监控主流程
-            log(f"webhook 推送失败: {exc}", "WARN")
+            if entry.is_file() and entry.stat().st_mtime < cutoff:
+                os.remove(entry.path)
+                removed += 1
+        except OSError:
+            continue
+    if removed:
+        log(f"已清理 {removed} 张超过 {keep_days} 天的截图")
+    return removed
 
 
 def event_log(path: str, record: dict) -> None:
@@ -307,6 +398,7 @@ def event_log(path: str, record: dict) -> None:
     del EVENTS[:-200]
     if not path:
         return
+    rotate_log(path)
     try:
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -668,6 +760,7 @@ class StreamWorker(threading.Thread):
         self.audio_hist: list = []
         self.audio_only = False
         self.has_audio = True
+        self._snap_busy = False
         self.yavg_hist: list = []
         self.bitrate = None
         self.latency = None
@@ -885,12 +978,21 @@ class StreamWorker(threading.Thread):
             text = f"{title}\n持续: {duration:.0f}s\n{detail}\n地址: {self.cfg['url']}"
             log(text, "ALERT")
             event_log(self.evlog, {"stream": name, "event": alarm.label, "detail": detail})
+            folder = self.cfg.get("snapshot_dir") or "."
             if alarm.label == "黑屏":
-                threading.Thread(
-                    target=self._snapshot,
-                    args=(self.cfg.get("snapshot_dir") or ".", name),
-                    daemon=True,
-                ).start()
+                threading.Thread(target=self._snapshot, args=(folder, name), daemon=True).start()
+            elif alarm.label == "断流":
+                # 断流抓图最容易砸锅（流已经死了），放后台线程且同一时刻只跑一个
+                if not self._snap_busy:
+                    self._snap_busy = True
+
+                    def _grab():
+                        try:
+                            self._snapshot_down(folder, name)
+                        finally:
+                            self._snap_busy = False
+
+                    threading.Thread(target=_grab, daemon=True).start()
 
             # 短故障只留痕，窗口内的重复故障合并推送，避免值班被刷屏
             if ALERT_GATE is None:
@@ -948,20 +1050,42 @@ class StreamWorker(threading.Thread):
             return f"画面平均亮度 YAVG={avg}，低于黑场阈值"
         return ""
 
-    def _snapshot(self, folder: str, name: str) -> None:
-        path = os.path.join(folder, f"{name}_{datetime.now():%Y%m%d_%H%M%S}.jpg")
+    def _save_frame(self, folder: str, name: str, tag: str, force: bool) -> str:
+        """抓一帧存成 jpg，返回路径；force=True 走最新一帧，否则优先用缓存。
+
+        断流时用缓存更合理：缓存里往往是「故障前最后一帧」，比拉一个已死的流更有诊断价值。
+        """
+        data = grab_snapshot(name, force=force)
+        note = ""
+        if not data:
+            with SNAPSHOT_LOCK:
+                cached = SNAPSHOT_CACHE.get(name)
+            if cached:
+                data = cached[1]
+                note = "（实时取帧失败，使用最近一次缓存）"
+        if not data:
+            return ""
         try:
             os.makedirs(folder, exist_ok=True)
-            subprocess.run(
-                [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
-                 "-i", self.cfg["url"], "-frames:v", "1", path],
-                timeout=15,
-                creationflags=NO_WINDOW,
-            )
-            log(f"已保存黑屏截图 {path}")
-            self.notifier.send(f"黑屏截图: {path}")
-        except Exception as exc:
-            log(f"截图失败: {exc}", "WARN")
+            path = os.path.join(folder, f"{name}_{datetime.now():%Y%m%d_%H%M%S}_{tag}.jpg")
+            with open(path, "wb") as fh:
+                fh.write(data)
+            log(f"[{name}] 已保存{tag}截图 {path}{note}")
+            return path
+        except OSError as exc:
+            log(f"[{name}] 截图保存失败: {exc}", "WARN")
+            return ""
+
+    def _snapshot(self, folder: str, name: str) -> None:
+        path = self._save_frame(folder, name, "black", force=True)
+        if not path:
+            log(f"[{name}] 黑屏截图失败：取不到画面", "WARN")
+            return
+        self.notifier.send(f"黑屏截图: {path}")
+
+    def _snapshot_down(self, folder: str, name: str) -> None:
+        """断流时留一张图，用来区分「源端停更」还是「网络/编码挂了」"""
+        self._save_frame(folder, name, "down", force=False)
 
     def audio_active(self, now: float) -> bool:
         """最近 3 秒内有超过阈值的音频电平，视为正在出声"""
@@ -1190,6 +1314,8 @@ def add_stream(name: str, url: str) -> None:
 
 def remove_stream(name: str) -> None:
     with STATE["lock"]:
+        if STATE["raw"] is None or not STATE["path"]:
+            raise ValueError("监控进程不是用配置文件启动的，无法保存")
         worker = next((w for w in WORKERS if w.cfg["name"] == name), None)
         if worker is None:
             raise ValueError("没有找到这一路")
@@ -1209,16 +1335,20 @@ def _stream_by_name(name: str):
     return None
 
 
-def grab_snapshot(name: str):
-    """按需抓一帧画面，缓存 20 秒，避免看板反复点导致重复拉流"""
+def grab_snapshot(name: str, force: bool = False):
+    """按需抓一帧画面，缓存 20 秒，避免看板反复点导致重复拉流
+
+    force=True 时绕过缓存（黑屏要的是「当下这一帧」，缓存里可能是黑屏之前的正常画面）
+    """
     worker = _stream_by_name(name)
     if worker is None:
         return None
     now = time.monotonic()
-    with SNAPSHOT_LOCK:
-        cached = SNAPSHOT_CACHE.get(name)
-        if cached and now - cached[0] < SNAPSHOT_TTL:
-            return cached[1]
+    if not force:
+        with SNAPSHOT_LOCK:
+            cached = SNAPSHOT_CACHE.get(name)
+            if cached and now - cached[0] < SNAPSHOT_TTL:
+                return cached[1]
     try:
         result = subprocess.run(
             [
@@ -1466,20 +1596,72 @@ def start_dashboard(port: int, host: str, started_at: float, notifier_enabled: b
 # -------------------------------------------------------------------------- 入口
 
 
+class ConfigError(Exception):
+    """配置文件不合法：信息要能直接告诉用户哪一行/哪一路有问题"""
+
+
+URL_SCHEMES = ("http://", "https://", "rtmp://", "rtsp://")
+
+
+def _validate_streams(streams: list) -> None:
+    """校验监控源：重名会让历史串台、删除接口误删，空地址会让进程空转"""
+    if not isinstance(streams, list):
+        raise ConfigError("streams 必须是数组")
+    seen: dict[str, int] = {}
+    for idx, item in enumerate(streams):
+        where = f"第 {idx + 1} 路"
+        if not isinstance(item, dict):
+            raise ConfigError(f"{where} 必须是对象，且包含 name 与 url 两个字段")
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("url") or "").strip()
+        if not name:
+            raise ConfigError(f"{where} 缺少 name")
+        if not url:
+            raise ConfigError(f"{where}（{name}）缺少 url")
+        if not url.lower().startswith(URL_SCHEMES):
+            raise ConfigError(
+                f"{where}（{name}）的地址协议不支持：{url[:60]}（只支持 http/https/rtmp/rtsp）"
+            )
+        if name in seen:
+            raise ConfigError(
+                f"流名称重复：「{name}」出现在第 {seen[name] + 1} 路和第 {idx + 1} 路"
+                "（同名会导致报警历史混在一起、删除时误删两路）"
+            )
+        seen[name] = idx
+
+
 def load_config(path: str | None, args) -> dict:
     cfg = {"webhook": "", "log_file": "events.jsonl", "snapshot_dir": "snapshots",
            "web_port": 0, "defaults": {}, "streams": [], "pages": [],
            "page_probe": True}
     user = None
     if path:
-        with open(path, "r", encoding="utf-8") as fh:
-            user = json.load(fh)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                user = json.load(fh)
+        except FileNotFoundError:
+            raise ConfigError(f"找不到配置文件：{path}")
+        except json.JSONDecodeError as exc:
+            raise ConfigError(
+                f"{path} 不是合法 JSON：第 {exc.lineno} 行第 {exc.colno} 列 —— {exc.msg}"
+                "（常见原因是少了逗号、多了尾逗号、引号没闭合）"
+            )
+        if not isinstance(user, dict):
+            raise ConfigError(f"{path} 的最外层必须是对象 {{ ... }}")
+
         for key in ("webhook", "log_file", "snapshot_dir", "web_port", "page_probe"):
             if key in user:
                 cfg[key] = user[key]
         cfg["defaults"] = user.get("defaults", {})
         cfg["streams"] = user.get("streams", [])
         cfg["pages"] = user.get("pages", [])
+
+        if not isinstance(cfg["defaults"], dict):
+            raise ConfigError("defaults 必须是对象")
+        port = cfg["web_port"]
+        if not isinstance(port, int) or not (0 <= port <= 65535):
+            raise ConfigError(f"web_port 必须是 0~65535 的整数，当前是 {port!r}")
+        _validate_streams(cfg["streams"])
 
     defaults = {**DEFAULTS, **cfg["defaults"]}
     overrides = {}
@@ -1539,7 +1721,10 @@ def main() -> None:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
     started_at = time.monotonic()
-    cfg = load_config(args.config, args)
+    try:
+        cfg = load_config(args.config, args)
+    except ConfigError as exc:
+        sys.exit(f"配置错误：{exc}")
     webhook = args.webhook or cfg.get("webhook", "")
     notifier = Notifier(webhook)
     stop = threading.Event()
@@ -1556,9 +1741,16 @@ def main() -> None:
 
     log(f"已启动 {len(workers)} 路监控" + ("，webhook 已启用" if notifier.enabled else "，未配置 webhook"))
 
+    _defaults = cfg.get("defaults") or {}
+
+    # 日志滚动与截图清理：长期运行的机器没人会手工清，启动时先做一遍
+    global LOG_MAX_BYTES
+    LOG_MAX_BYTES = int(_defaults.get("log_max_bytes") or 0)
+    rotate_log(cfg.get("log_file", ""), LOG_MAX_BYTES)
+    cleanup_snapshots(cfg.get("snapshot_dir", ""), int(_defaults.get("snapshot_keep_days") or 0))
+
     # 告警闸门：短故障只记录、窗口内重复故障合并（阈值在 defaults 里）
     global ALERT_GATE
-    _defaults = cfg.get("defaults") or {}
     gate_min = float(_defaults.get("alert_min_duration") or 0)
     gate_window = float(_defaults.get("alert_merge_window") or 600)
     ALERT_GATE = AlertGate(gate_min, gate_window)

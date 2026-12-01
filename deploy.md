@@ -36,7 +36,11 @@
 
 `copytruncate` 保证进程不需要重启（进程用追加写，截断后接着写）。
 
-`snapshots/` 里的黑屏截图不会自动清理，按需加一条 `find ... -mtime +30 -delete` 的 cron。
+> 应用本身也会滚动：`events.jsonl` 超过 `log_max_bytes`（默认 20 MB）自动变成 `.1`。
+> 配了 logrotate 就以 logrotate 为准，把 `log_max_bytes` 设为 0，避免两边同时动手。
+
+**截图**：`snapshots/` 在启动时按 `snapshot_keep_days`（默认 30 天）自动清理，不需要额外 cron。
+如果进程长期不重启，也可以再加一条 `find /opt/slow-tv/snapshots -mtime +30 -delete` 兜底。
 
 ## 3. 故障排查
 

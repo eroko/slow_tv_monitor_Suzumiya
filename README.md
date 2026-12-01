@@ -339,6 +339,16 @@ python monitor.py --url "http://127.0.0.1/none.m3u8" --name 通道测试 \
 
 `config.json` 里 `defaults` 是全局默认值，`streams` 里每一项可以覆盖任意字段。
 
+启动时会先校验配置，不合法直接报错退出（退出码 1），不会带着坏配置空转：
+
+| 检查项 | 报错示例 |
+| --- | --- |
+| JSON 语法 | `config.json 不是合法 JSON：第 12 行第 5 列 —— Expecting ',' delimiter` |
+| 流重名 | `流名称重复：「敖东大桥」出现在第 1 路和第 2 路` |
+| 缺字段 | `第 3 路（渤海湖公园）缺少 url` |
+| 协议不支持 | `第 2 路的地址协议不支持：ftp://...（只支持 http/https/rtmp/rtsp）` |
+| 端口越界 | `web_port 必须是 0~65535 的整数` |
+
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `black_min_duration` | 15 | 黑屏持续多少秒告警 |
@@ -355,6 +365,8 @@ python monitor.py --url "http://127.0.0.1/none.m3u8" --name 通道测试 \
 | `alert_min_duration` | 0 | 短于该秒数的故障只记录不推送，0 关闭。要大于 `down_confirm` 才有效 |
 | `alert_merge_window` | 600 | 同一路同类故障的合并窗口 |
 | `watchdog_timeout` | 300 | 超过该秒数没有采样就推送「监控可能已卡死」，0 关闭 |
+| `log_max_bytes` | 20971520 | `events.jsonl` 超过该大小就滚动成 `.1`，0 关闭 |
+| `snapshot_keep_days` | 30 | 启动时清理超过该天数的截图，0 关闭 |
 | `sample_fps` | 1 | 每秒抽几帧做检测 |
 | `status_interval` | 300 | 每隔多少秒打印一行运行状态，0 表示关闭 |
 | `pdt_max_lag` | 900 | 切片时间戳落后多少秒算源端停更，0 关闭。慢直播正常有几分钟延迟，别设太小 |
@@ -546,13 +558,31 @@ UI 组件全部来自 Ant Design（`ConfigProvider` 的 darkAlgorithm + token �
 ## 告警
 
 按 webhook 域名自动适配企业微信、钉钉、飞书的机器人格式，其他地址按 `{"text": "..."}` POST。
-钉钉机器人如果开了"自定义关键词"，建议把关键词设成"告警"。推送失败只记 WARN，不影响监控。
+
+- **失败重试**：网络错误 / 5xx 自动重试 2 次（间隔 1s、2s），仍失败只记 WARN，不影响监控主流程
+- **业务拒收识别**：机器人返回 `errcode != 0`（关键词不匹配、IP 白名单、机器人被移除）时
+  直接记录原因且**不重试**——这类问题重试也不会成功
+- 钉钉机器人如果开了「自定义关键词」，建议把关键词设成「告警」
 
 ## 输出
 
 - 控制台日志（`ALERT` 级别即告警）
 - `events.jsonl`：结构化事件，含流名称、事件类型、原因、持续时长
-- `snapshots/`：黑屏截图
+- `snapshots/`：故障截图，文件名带 `_down`（断流）或 `_black`（黑屏）后缀
+
+**日志滚动**：`events.jsonl` 超过 `log_max_bytes`（默认 20 MB）时滚动成 `events.jsonl.1`，
+只保留上一份。Windows 上 NSSM 重定向的 `monitor.log` 不受程序控制，建议在服务里开启 NSSM 自带滚动：
+
+```powershell
+nssm set SlowTvMonitor AppRotateFiles 1
+nssm set SlowTvMonitor AppRotateOnline 1
+nssm set SlowTvMonitor AppRotateBytes 10485760
+```
+
+**截图清理**：启动时删除超过 `snapshot_keep_days`（默认 30 天）的截图，避免目录无限增长。
+
+**断流抓图**：断流告警时会存一张图——优先用看板最近缓存的「故障前最后一帧」，
+实时拉不到就退回缓存；两者都没有则跳过并记一条 WARN。
 
 ## 已知限制
 

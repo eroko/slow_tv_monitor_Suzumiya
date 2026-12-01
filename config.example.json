@@ -21,7 +21,9 @@
     "alert_min_duration": 0,
     "alert_merge_window": 600,
     "watchdog_timeout": 300,
-    "restart_backoff_max": 120
+    "restart_backoff_max": 120,
+    "log_max_bytes": 20971520,
+    "snapshot_keep_days": 30
   },
   "streams": [
     {

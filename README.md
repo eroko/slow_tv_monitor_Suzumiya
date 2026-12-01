@@ -274,6 +274,25 @@ python monitor.py --url "http://127.0.0.1/none.m3u8" --name 通道测试 \
 
 更细的 Linux 运维（容量估算、日志轮转、故障排查）见 [deploy.md](deploy.md)。
 
+## 测试
+
+纯标准库写的脚本式测试，不需要 pytest，也不需要装依赖；Windows / Linux 通用。
+
+```bash
+python tests/run_all.py              # 全部（约 20 秒）
+python tests/run_all.py test_alert   # 只跑一个
+```
+
+| 测试 | 覆盖 |
+| --- | --- |
+| `test_history` | 报警历史配对：正常恢复、跨重启遗留的孤儿、同类连续两次、中断事件、持续中计时 |
+| `test_alert` | 告警聚合（短故障不推送 / 窗口内合并）、指数退避、心跳检测 |
+| `test_config_retry` | 配置校验（重名 / 缺字段 / 协议 / 端口 / JSON 语法）、`--url` 模式的删除保护、webhook 重试与拒收 |
+| `test_log_snap` | 事件日志滚动、断流截图（实时帧失败时退回缓存）、截图过期清理 |
+
+每个测试都在独立子进程里跑，改全局状态的用例互不影响；`run_all.py` 在任意目录下执行都可以，
+退出码 0 表示全过，1 表示有失败。
+
 ## 判定逻辑
 
 ### 断流

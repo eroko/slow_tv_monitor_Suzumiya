@@ -39,8 +39,8 @@
 > 应用本身也会滚动：`events.jsonl` 超过 `log_max_bytes`（默认 20 MB）自动变成 `.1`。
 > 配了 logrotate 就以 logrotate 为准，把 `log_max_bytes` 设为 0，避免两边同时动手。
 
-**截图**：`snapshots/` 在启动时按 `snapshot_keep_days`（默认 30 天）自动清理，不需要额外 cron。
-如果进程长期不重启，也可以再加一条 `find /opt/slow-tv/snapshots -mtime +30 -delete` 兜底。
+**截图**：`snapshots/` 按 `snapshot_keep_days`（默认 30 天）自动清理，
+启动时做一次，之后每 `snapshot_cleanup_interval`（默认 6 小时）再做一次，不需要额外 cron。
 
 ## 3. 故障排查
 

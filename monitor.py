@@ -102,8 +102,10 @@ DEFAULTS = {
     "restart_backoff_max": 120.0,
     # 事件日志超过该字节数就滚动成 .1（0 = 不滚动）
     "log_max_bytes": 20 * 1024 * 1024,
-    # 快照保留天数，超期在启动时清理（0 = 不清理）
+    # 快照保留天数，超期清理（0 = 不清理）
     "snapshot_keep_days": 30,
+    # 定期清理截图的间隔秒数（默认 6 小时，0 = 只在启动时清一次）
+    "snapshot_cleanup_interval": 6 * 3600,
     # 每秒抽几帧做检测
     "sample_fps": 1,
     # 本地文件测试时按实时速度播放
@@ -390,6 +392,17 @@ def cleanup_snapshots(folder: str, keep_days: int) -> int:
     if removed:
         log(f"已清理 {removed} 张超过 {keep_days} 天的截图")
     return removed
+
+
+def snapshot_janitor(folder: str, keep_days: int, interval: float, stop: threading.Event) -> None:
+    """定期清理过期截图。
+
+    常驻的监控进程可能几个月不重启，只在启动时清一次等于不清。
+    """
+    if interval <= 0:
+        return
+    while not stop.wait(interval):
+        cleanup_snapshots(folder, keep_days)
 
 
 def event_log(path: str, record: dict) -> None:
@@ -1747,7 +1760,21 @@ def main() -> None:
     global LOG_MAX_BYTES
     LOG_MAX_BYTES = int(_defaults.get("log_max_bytes") or 0)
     rotate_log(cfg.get("log_file", ""), LOG_MAX_BYTES)
-    cleanup_snapshots(cfg.get("snapshot_dir", ""), int(_defaults.get("snapshot_keep_days") or 0))
+
+    snap_dir = cfg.get("snapshot_dir", "")
+    snap_days = int(_defaults.get("snapshot_keep_days") or 0)
+    cleanup_snapshots(snap_dir, snap_days)
+    snap_interval = float(_defaults.get("snapshot_cleanup_interval") or 0)
+    if snap_interval > 0:
+        snap_interval = max(60.0, snap_interval)   # 防止配成 1 秒把磁盘扫出火星
+    if snap_days > 0 and snap_interval > 0:
+        threading.Thread(
+            target=snapshot_janitor,
+            args=(snap_dir, snap_days, snap_interval, stop),
+            daemon=True,
+            name="snapshot-janitor",
+        ).start()
+        log(f"截图定期清理已启用：每 {snap_interval / 3600:.1f} 小时清理超过 {snap_days} 天的文件")
 
     # 告警闸门：短故障只记录、窗口内重复故障合并（阈值在 defaults 里）
     global ALERT_GATE

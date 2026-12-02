@@ -23,7 +23,8 @@
     "watchdog_timeout": 300,
     "restart_backoff_max": 120,
     "log_max_bytes": 20971520,
-    "snapshot_keep_days": 30
+    "snapshot_keep_days": 30,
+    "snapshot_cleanup_interval": 21600
   },
   "streams": [
     {

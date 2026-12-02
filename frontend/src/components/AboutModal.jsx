@@ -21,7 +21,7 @@ export default function AboutModal({ open, onClose, streams, uptime, todayCount 
         <div className="mark">ST</div>
         <div>
           <h2>
-            慢直播 · 播出监控 <Tag color="cyan">v1.1.2</Tag>
+            慢直播 · 播出监控 <Tag color="cyan">v1.1.3</Tag>
           </h2>
           <p>Slow TV Monitoring Center</p>
         </div>

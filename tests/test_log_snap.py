@@ -76,4 +76,34 @@ print(f"  删除 {removed} 张，old 存在={os.path.exists(old)}，new 存在={
 assert removed == 1 and not os.path.exists(old) and os.path.exists(new)
 
 print()
+print("=== 4. 定期清理线程 ===")
+import threading
+
+janitor_old = os.path.join(tmp, "janitor_old.jpg")
+open(janitor_old, "wb").write(b"x")
+os.utime(janitor_old, (past, past))
+
+stop = threading.Event()
+thread = threading.Thread(
+    target=monitor.snapshot_janitor,
+    args=(tmp, 30, 0.2, stop),
+    daemon=True,
+)
+thread.start()
+
+deadline = time.time() + 5
+while time.time() < deadline and os.path.exists(janitor_old):
+    time.sleep(0.05)
+removed_by_thread = not os.path.exists(janitor_old)
+stop.set()
+thread.join(timeout=2)
+print(f"  过期文件被周期清理={removed_by_thread}，线程已退出={not thread.is_alive()}")
+assert removed_by_thread, "定期清理线程没有删掉过期文件"
+assert not thread.is_alive(), "stop 后线程没有退出"
+
+# interval <= 0 直接返回，不起循环
+monitor.snapshot_janitor(tmp, 30, 0, stop)   # 不应阻塞
+print("  interval=0 时直接返回: ok")
+
+print()
 print("全部通过")

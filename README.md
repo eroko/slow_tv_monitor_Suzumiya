@@ -385,7 +385,8 @@ python tests/run_all.py test_alert   # 只跑一个
 | `alert_merge_window` | 600 | 同一路同类故障的合并窗口 |
 | `watchdog_timeout` | 300 | 超过该秒数没有采样就推送「监控可能已卡死」，0 关闭 |
 | `log_max_bytes` | 20971520 | `events.jsonl` 超过该大小就滚动成 `.1`，0 关闭 |
-| `snapshot_keep_days` | 30 | 启动时清理超过该天数的截图，0 关闭 |
+| `snapshot_keep_days` | 30 | 删除超过该天数的截图，0 关闭 |
+| `snapshot_cleanup_interval` | 21600 | 定期清理截图的间隔（秒），默认 6 小时；0 = 只在启动时清一次 |
 | `sample_fps` | 1 | 每秒抽几帧做检测 |
 | `status_interval` | 300 | 每隔多少秒打印一行运行状态，0 表示关闭 |
 | `pdt_max_lag` | 900 | 切片时间戳落后多少秒算源端停更，0 关闭。慢直播正常有几分钟延迟，别设太小 |
@@ -598,7 +599,9 @@ nssm set SlowTvMonitor AppRotateOnline 1
 nssm set SlowTvMonitor AppRotateBytes 10485760
 ```
 
-**截图清理**：启动时删除超过 `snapshot_keep_days`（默认 30 天）的截图，避免目录无限增长。
+**截图清理**：`snapshot_keep_days`（默认 30 天）之前的截图会被删除。清理时机有两个：
+进程启动时扫一遍，之后每 `snapshot_cleanup_interval`（默认 6 小时）再扫一次——
+常驻进程几个月不重启也不会让目录无限增长。把间隔设为 0 则只在启动时清理。
 
 **断流抓图**：断流告警时会存一张图——优先用看板最近缓存的「故障前最后一帧」，
 实时拉不到就退回缓存；两者都没有则跳过并记一条 WARN。
